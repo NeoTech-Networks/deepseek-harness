@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
+  idleAgentUnloadMs,
 } from '../src/agent.ts'
 import { installSessionReadTestServices, testSessionPersistence } from './test-remote.ts'
 
@@ -261,5 +262,110 @@ describe('ApiSession creation', () => {
     writeFileSync(file, 'not a directory')
     await expect(agents.createSession({ cwd: join(file, 'child'), reusable: () => true }))
       .rejects.toThrow('failed to ensure project directory')
+  })
+})
+
+describe('ApiSession idle Agent unload', () => {
+  const MINUTE = 60_000
+  const IDLE = 30 * MINUTE
+
+  function observationOf(meta: SessionHeader): SessionObservation {
+    return {
+      source: 'prepared',
+      header: meta,
+      events: [],
+      cursor: -1,
+      projections: { asOfSeq: -1, values: {} },
+      retain: vi.fn(),
+      [Symbol.dispose]: vi.fn(),
+    } as unknown as SessionObservation
+  }
+
+  /** Resume one Session through the controller so it holds the Agent's handle. */
+  async function resumeHeld(
+    ctx: Context,
+    agents: ApiSessionAgentController,
+    id: string,
+  ): Promise<{ live: Agent & { status: string }; dispose: ReturnType<typeof vi.fn> }> {
+    const meta = header(id)
+    const live = Object.assign(agent(ctx, meta), { whenIdle: () => Promise.resolve() }) as Agent & { status: string }
+    const dispose = vi.fn(() => Promise.resolve())
+    vi.spyOn(ctx.agents, 'resume').mockImplementationOnce(async () => {
+      await ctx.agents.register(live)
+      return { agent: live, dispose }
+    })
+    await expect(agents.resolveObservedAgent(observationOf(meta))).resolves.toEqual({ agent: live })
+    return { live, dispose }
+  }
+
+  it('unloads a resumed Agent only after the full quiet time, once', async () => {
+    const { ctx, agents } = await harness()
+    const start = Date.now()
+    const { live, dispose } = await resumeHeld(ctx, agents, 'idle-held')
+
+    await expect(agents.unloadIdle(IDLE, start + IDLE - MINUTE)).resolves.toEqual([])
+    expect(dispose).not.toHaveBeenCalled()
+
+    await expect(agents.unloadIdle(IDLE, start + IDLE + MINUTE)).resolves.toEqual([live.session.header])
+    expect(dispose).toHaveBeenCalledOnce()
+    await expect(agents.unloadIdle(IDLE, start + 2 * IDLE)).resolves.toEqual([])
+    expect(dispose).toHaveBeenCalledOnce()
+  })
+
+  it('keeps an idle Agent while a client is showing its Session', async () => {
+    const { ctx, agents } = await harness()
+    const { live, dispose } = await resumeHeld(ctx, agents, 'idle-shown')
+    const later = Date.now() + 2 * IDLE
+    await expect(agents.unloadIdle(IDLE, later, sessionId => sessionId === live.id)).resolves.toEqual([])
+    expect(dispose).not.toHaveBeenCalled()
+    await expect(agents.unloadIdle(IDLE, later, () => false)).resolves.toEqual([live.session.header])
+  })
+
+  it('keeps a running Agent, the parent of a running child, and an Agent still in maintenance', async () => {
+    const { ctx, agents } = await harness()
+    const later = Date.now() + 2 * IDLE
+
+    const running = await resumeHeld(ctx, agents, 'idle-running')
+    running.live.status = 'running'
+
+    const parent = await resumeHeld(ctx, agents, 'idle-parent')
+    const childMeta = { ...header('idle-child'), parentSession: parent.live.id, origin: 'subagent' as const }
+    const child = agent(ctx, childMeta) as Agent & { status: string }
+    child.status = 'running'
+    await ctx.agents.register(child)
+
+    const busy = await resumeHeld(ctx, agents, 'idle-maintenance')
+    Object.assign(busy.live, { whenIdle: () => new Promise<void>(() => {}) })
+
+    await expect(agents.unloadIdle(IDLE, later)).resolves.toEqual([])
+    expect(running.dispose).not.toHaveBeenCalled()
+    expect(parent.dispose).not.toHaveBeenCalled()
+    expect(busy.dispose).not.toHaveBeenCalled()
+
+    running.live.status = 'idle'
+    child.status = 'idle'
+    Object.assign(busy.live, { whenIdle: () => Promise.resolve() })
+    const unloaded = await agents.unloadIdle(IDLE, later)
+    expect(unloaded.map(meta => meta.id).sort()).toEqual(['idle-maintenance', 'idle-parent', 'idle-running'])
+  })
+
+  it('restarts the quiet time on every Session event', async () => {
+    const { ctx, agents } = await harness()
+    const { live, dispose } = await resumeHeld(ctx, agents, 'idle-touched')
+    const before = Date.now()
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(before + IDLE)
+    live.session.append('agent-preset/selected', { agentPreset: 'standard' })
+    clock.mockRestore()
+    await expect(agents.unloadIdle(IDLE, before + IDLE + MINUTE)).resolves.toEqual([])
+    expect(dispose).not.toHaveBeenCalled()
+  })
+
+  it('reads the delay from the environment value', () => {
+    expect(idleAgentUnloadMs(undefined)).toBe(IDLE)
+    expect(idleAgentUnloadMs('')).toBe(IDLE)
+    expect(idleAgentUnloadMs('nonsense')).toBe(IDLE)
+    expect(idleAgentUnloadMs('-5')).toBe(IDLE)
+    expect(idleAgentUnloadMs('0')).toBe(0)
+    expect(idleAgentUnloadMs('45')).toBe(45 * MINUTE)
   })
 })

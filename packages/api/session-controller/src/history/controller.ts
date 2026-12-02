@@ -23,6 +23,8 @@ export class HistoryController {
 
   /** Reconnect state for this controller's assistant subscriptions. */
   readonly streamsListener: SessionAssistantStreamsListener
+  /** Open event subscriptions per Session: a client is showing that Session. */
+  private readonly watchers = new Map<SessionId, number>()
 
   /** @param ctx - Host context carrying Session reads and projections. */
   constructor(private readonly ctx: Context) {
@@ -55,9 +57,26 @@ export class HistoryController {
    * @returns subscription readiness followed by event frames; readiness does not establish existence.
    */
   async *observeEvent(request: SessionObserveEventRequest, signal: AbortSignal): AsyncIterable<SessionEventFrame> {
-    using listener = new EventListener(this.ctx, addressId(request.address), signal)
-    yield { type: 'ready' }
-    yield* listener.events()
+    const sessionId = addressId(request.address)
+    this.watchers.set(sessionId, (this.watchers.get(sessionId) ?? 0) + 1)
+    try {
+      using listener = new EventListener(this.ctx, sessionId, signal)
+      yield { type: 'ready' }
+      yield* listener.events()
+    } finally {
+      const left = (this.watchers.get(sessionId) ?? 1) - 1
+      if (left > 0) this.watchers.set(sessionId, left)
+      else this.watchers.delete(sessionId)
+    }
+  }
+
+  /**
+   * Whether any client holds an event subscription to a Session, as an open view does.
+   * @param sessionId - Session identity to test.
+   * @returns whether at least one subscription is open.
+   */
+  isWatched(sessionId: SessionId): boolean {
+    return this.watchers.has(sessionId)
   }
 
   /**

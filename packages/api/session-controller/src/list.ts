@@ -235,6 +235,16 @@ export class ApiSessionList {
     return items
   }
 
+  /**
+   * Summarize a Session this Host just unloaded, from its header alone, so the
+   * list keeps its row after the `api-session/removed` its disposal published.
+   * @param header - header of the Session whose Agent was unloaded.
+   * @returns the cold row the next full list read would also return.
+   */
+  coldSummaryFor(header: SessionHeader): SessionSummary {
+    return this.summarizeCold({ header, live: false, persisted: true })
+  }
+
   private summarizeCold({ header, formatStatus }: SessionRecord): SessionSummary {
     const projections = this.projectionsFor(header, undefined)
     const metadata = projections?.values.sessionListMetadata
