@@ -18,6 +18,7 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type {} from '@deepseek-ai/dsh-api-remote-access'
 import {
   ApiSessionAgentController,
+  idleAgentUnloadMs,
   type ApiSessionAgentResult,
 } from './agent.ts'
 import { SessionCommandController, hasPromptContent } from './commands.ts'
@@ -83,6 +84,9 @@ declare module '@deepseek-ai/cordis' {
     sessionController: SessionController
   }
 }
+
+/** How often idle Agents are looked for. */
+const IDLE_SWEEP_MS = 60_000
 
 /**
  * Extract the Session resource from an ID or a history address.
@@ -222,6 +226,7 @@ export class SessionController extends TypertRemoteService {
     ctx.fiber.assertActive()
     await this.listState.initialize()
     ctx.fiber.assertActive()
+    this.installIdleAgentUnload(idleAgentUnloadMs(process.env.DSH_IDLE_AGENT_UNLOAD_MINUTES))
     ctx.plugin(SessionFileReferences)
     ctx.plugin(SessionMediaReferences)
     ctx.plugin(SessionSkillCatalog)
@@ -253,6 +258,33 @@ export class SessionController extends TypertRemoteService {
       if (event.type !== 'user/message' || event.data.source.kind !== 'user') return
       ctx.emit('api-session/activity', session.id, event.time)
     })
+  }
+
+  /**
+   * Unload Agents idle past `idleMs` once a minute, and keep each unloaded
+   * Session's row in the list as a cold row. Disabled when `idleMs` is 0.
+   * @param idleMs - quiet time before an Agent is unloaded.
+   */
+  private installIdleAgentUnload(idleMs: number): void {
+    if (idleMs <= 0) return
+    const ctx = this.ctx
+    ctx.effect(() => {
+      let sweep: Promise<void> | undefined
+      const timer = setInterval(() => {
+        if (sweep !== undefined) return
+        sweep = this.agents.unloadIdle(idleMs, Date.now(), sessionId => this.historyController.isWatched(sessionId)).then((headers) => {
+          for (const header of headers) ctx.emit('api-session/added', this.listState.coldSummaryFor(header))
+          if (headers.length > 0) ctx.logger.info(`session-controller: unloaded ${headers.length} Agent(s) idle over ${Math.round(idleMs / 60_000)} min`)
+        }, (error: unknown) => {
+          ctx.logger.warn(`session-controller: idle Agent unload failed: ${errorChain(error)}`)
+        }).finally(() => { sweep = undefined })
+      }, Math.min(IDLE_SWEEP_MS, idleMs))
+      timer.unref()
+      return async () => {
+        clearInterval(timer)
+        await sweep
+      }
+    }, 'session-controller: idle Agent unload')
   }
 
   /**

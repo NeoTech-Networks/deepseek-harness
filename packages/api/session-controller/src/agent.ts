@@ -3,12 +3,12 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import type { Agent, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
+import type { Agent, AgentHandle, AgentOptions, AgentSetup } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-default-model'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import { brandString } from '@deepseek-ai/dsh-brand'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-typert-registry'
@@ -112,11 +112,31 @@ export function apiSessionSubagentOwnershipError(sessionId: SessionId): ApiSessi
   )
 }
 
+/** Quiet time before an idle Agent is unloaded when the environment names none. */
+const DEFAULT_IDLE_AGENT_UNLOAD_MINUTES = 30
+
+/**
+ * Read the idle Agent unload delay from `DSH_IDLE_AGENT_UNLOAD_MINUTES`.
+ * @param raw - the variable's value; unset or invalid keeps the default, 0 disables.
+ * @returns the delay in milliseconds, or 0 when unloading is off.
+ */
+export function idleAgentUnloadMs(raw: string | undefined): number {
+  const minutes = raw === undefined || raw.trim() === '' ? Number.NaN : Number(raw)
+  const chosen = Number.isFinite(minutes) && minutes >= 0 ? minutes : DEFAULT_IDLE_AGENT_UNLOAD_MINUTES
+  return Math.round(chosen * 60_000)
+}
+
 /** Owns every operation that may create, resume, or configure a Web Agent. */
 export class ApiSessionAgentController {
   private readonly resumes = new Map<SessionId, Promise<Agent>>()
   private readonly claims = new Map<SessionId, Promise<void>>()
   private readonly imageAdmissionChains = new WeakMap<Agent, Promise<void>>()
+  /** Handles of the Agents this controller created or resumed: the only capability that unloads them. */
+  private readonly handles = new Map<SessionId, AgentHandle>()
+  /** Last time each held Agent was resumed, changed status, or its Session appended an event. */
+  private readonly lastActive = new Map<SessionId, number>()
+  /** Unloads in flight; a resolve or claim of the same identity waits for its unload first. */
+  private readonly unloading = new Map<SessionId, Promise<void>>()
 
   /** @param ctx - Host context carrying Agent, model, persistence, and Typert services. */
   constructor(private readonly ctx: Context) {}
@@ -126,6 +146,13 @@ export class ApiSessionAgentController {
    */
   initialize(): void {
     const ctx = this.ctx
+    ctx.on('agent/status', ({ agent }) => { this.touch(agent.id) }, { global: true })
+    ctx.on('session/event', (session) => { this.touch(session.id) }, { global: true })
+    ctx.on('agent/disposed', ({ agent }) => {
+      if (this.handles.get(agent.id)?.agent !== agent) return
+      this.handles.delete(agent.id)
+      this.lastActive.delete(agent.id)
+    }, { global: true })
     ctx.typert.lookups.configure('agent', async (sessionId: SessionId) => {
       const found = await this.resolveAgent(sessionId)
       if ('error' in found) throw found.error
@@ -165,6 +192,8 @@ export class ApiSessionAgentController {
     sessionId: SessionId,
     observation?: SessionObservation,
   ): Promise<ApiSessionAgentResult> {
+    const unloading = this.unloading.get(sessionId)
+    if (unloading !== undefined) await unloading
     const live = this.liveAgent(sessionId)
     if (live !== undefined) return live
     const attached = this.ctx.sessions.get(sessionId)
@@ -310,11 +339,97 @@ export class ApiSessionAgentController {
     if (published !== undefined && hasApiSessionSubagentOwner(published)) {
       throw new ApiSessionSubagentOwnership(sessionId)
     }
-    return (await this.ctx.agents.resume({
+    return this.retain(await this.ctx.agents.resume({
       resumeSessionId: sessionId,
       agentOptions: this.agentOptions(),
       setup: composition.setup,
-    })).agent
+    }))
+  }
+
+  /**
+   * Unload every Agent this controller holds that has been idle for at least
+   * `idleMs`: no status change, no Session event, and no resume in that time,
+   * no maintenance task, no claim or resume in flight, and no running child
+   * Session, and no client showing it. Without this a resumed Agent and its whole Session log stay in
+   * Host memory until the Host exits. The next resolve resumes it again.
+   * @param idleMs - minimum quiet time before an Agent is unloaded.
+   * @param now - clock reading the quiet time is measured against.
+   * @param watched - whether a client is showing a Session; a shown Session is kept.
+   * @returns the headers of the Sessions whose Agents were unloaded.
+   */
+  async unloadIdle(
+    idleMs: number,
+    now = Date.now(),
+    watched: (sessionId: SessionId) => boolean = () => false,
+  ): Promise<SessionHeader[]> {
+    const due: AgentHandle[] = []
+    for (const [sessionId, handle] of this.handles) {
+      if (this.ctx.agents.get(sessionId) !== handle.agent) {
+        this.handles.delete(sessionId)
+        this.lastActive.delete(sessionId)
+        continue
+      }
+      if (this.isQuiet(sessionId, handle, idleMs, now, watched)) due.push(handle)
+    }
+    const unloaded: SessionHeader[] = []
+    for (const handle of due) {
+      const sessionId = handle.agent.id
+      // An earlier unload in this sweep awaited, so check again, including a
+      // maintenance task that keeps public status idle while it runs.
+      if (this.handles.get(sessionId) !== handle || !this.isQuiet(sessionId, handle, idleMs, now, watched)) continue
+      if (!await this.settlesNow(handle.agent)) continue
+      if (this.handles.get(sessionId) !== handle || !this.isQuiet(sessionId, handle, idleMs, now, watched)) continue
+      const header = handle.agent.session.header
+      this.handles.delete(sessionId)
+      this.lastActive.delete(sessionId)
+      const done = handle.dispose().then(() => true, (error: unknown) => {
+        this.ctx.logger.warn(`session-controller: unloading idle Agent "${sessionId}" failed: ${String(error)}`)
+        return false
+      })
+      const settled = done.then(() => undefined)
+      this.unloading.set(sessionId, settled)
+      const ok = await done
+      if (this.unloading.get(sessionId) === settled) this.unloading.delete(sessionId)
+      if (ok) unloaded.push(header)
+    }
+    return unloaded
+  }
+
+  private isQuiet(
+    sessionId: SessionId,
+    handle: AgentHandle,
+    idleMs: number,
+    now: number,
+    watched: (sessionId: SessionId) => boolean,
+  ): boolean {
+    if (handle.agent.status !== 'idle' || watched(sessionId)) return false
+    if (now - (this.lastActive.get(sessionId) ?? now) < idleMs) return false
+    if (this.resumes.has(sessionId) || this.claims.has(sessionId) || this.unloading.has(sessionId)) return false
+    for (const session of this.ctx.sessions.list()) {
+      if (session.header.parentSession === sessionId && this.ctx.agents.get(session.id)?.status === 'running') return false
+    }
+    return true
+  }
+
+  /** Whether no driver or maintenance task holds the Agent right now. */
+  private async settlesNow(agent: Agent): Promise<boolean> {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const settled = await Promise.race([
+      agent.whenIdle().then(() => true, () => false),
+      new Promise<boolean>((resolve) => { timer = setTimeout(() => { resolve(false) }, 0) }),
+    ])
+    clearTimeout(timer)
+    return settled
+  }
+
+  private touch(sessionId: SessionId): void {
+    if (this.handles.has(sessionId)) this.lastActive.set(sessionId, Date.now())
+  }
+
+  private retain(handle: AgentHandle): Agent {
+    this.handles.set(handle.agent.id, handle)
+    this.lastActive.set(handle.agent.id, Date.now())
+    return handle.agent
   }
 
   private async inOrder<Value>(sessionId: SessionId, operation: () => Promise<Value>): Promise<Value> {
@@ -330,6 +445,8 @@ export class ApiSessionAgentController {
 
   /** @returns the reused Session, a new Session under `sessionId` when none is stored, or a new Session under a minted identity. */
   private async claim(sessionId: SessionId, request: ApiSessionCreateRequest): Promise<Agent> {
+    const unloading = this.unloading.get(sessionId)
+    if (unloading !== undefined) await unloading
     const attached = this.ctx.sessions.get(sessionId)
     const live = this.ctx.agents.get(sessionId)
     if (attached !== undefined && hasApiSessionSubagentOwner(attached)) {
@@ -364,11 +481,11 @@ export class ApiSessionAgentController {
     if (!reusable) return this.createMinted(request.cwd, composition)
     this.assertPresetApplicable(sessionId, request.agentPreset)
     try {
-      return (await this.ctx.agents.resume({
+      return this.retain(await this.ctx.agents.resume({
         resumeSessionId: sessionId,
         agentOptions: this.agentOptions(),
         setup: this.reuseSetup(composition),
-      })).agent
+      }))
     } catch (error: unknown) {
       if (error instanceof ApiSessionStartedSinceObserved) return this.createMinted(request.cwd, composition)
       if (!(error instanceof Error) || error.name !== 'SessionAlreadyOwnedError') throw error
@@ -439,7 +556,7 @@ export class ApiSessionAgentController {
     } catch (error: unknown) {
       throw new Error(`failed to ensure project directory "${cwd}": ${String(error)}`, { cause: error })
     }
-    return (await this.ctx.agents.create({
+    return this.retain(await this.ctx.agents.create({
       sessionId,
       agentOptions: this.agentOptions(),
       meta: {
@@ -447,7 +564,7 @@ export class ApiSessionAgentController {
         ...(composition.agentPreset === undefined ? {} : { agentPreset: composition.agentPreset }),
       },
       setup: composition.setup,
-    })).agent
+    }))
   }
 
   private agentOptions(): AgentOptions {
