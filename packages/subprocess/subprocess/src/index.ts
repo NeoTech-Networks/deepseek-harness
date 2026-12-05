@@ -54,6 +54,28 @@ export type {
 export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
 
 /**
+ * Local patch 2026-12-05 (coding-memory-safe): a connection string carries its
+ * password under a name the pattern above does not see (`*_DSN`, or any name
+ * holding `scheme://user:password@host`). Both are dropped too. Proxy names keep
+ * their value: a child must route like its parent, and the proxy overlay below
+ * only rewrites them while a proxy is active.
+ */
+const SENSITIVE_ENV_NAME_SUFFIX = /(?:^|_)DSN$/i
+const CREDENTIAL_URL = /[a-z][a-z0-9+.-]*:\/\/[^\s/@:]+:[^\s/@]+@/i
+const PROXY_ENV_NAME = /^(?:HTTPS?|ALL|FTP)_PROXY$/i
+
+/**
+ * Whether one environment entry is credential-shaped by its name or its value.
+ * @param key - the environment name.
+ * @param value - the environment value.
+ * @returns true when the entry must not reach a child implicitly.
+ */
+export function isSensitiveEnvEntry(key: string, value: string): boolean {
+  return SENSITIVE_ENV_PATTERN.test(key) || SENSITIVE_ENV_NAME_SUFFIX.test(key)
+    || (!PROXY_ENV_NAME.test(key) && CREDENTIAL_URL.test(value))
+}
+
+/**
  * The ambient parent environment minus credential-shaped names and minus all
  * `DSH_*` names — the canonical base every harness child starts from. `PATH`,
  * `HOME`, locale, and proxy variables survive, so child CLIs run normally;
@@ -73,7 +95,7 @@ export const SENSITIVE_ENV_PATTERN = /KEY|PASSWORD|SECRET|TOKEN/i
 export function scrubbedParentEnv(): Record<string, string> {
   const env: Record<string, string> = {}
   for (const [key, value] of Object.entries(process.env)) {
-    if (value !== undefined && !SENSITIVE_ENV_PATTERN.test(key) && !key.toUpperCase().startsWith(DSH_ENV_PREFIX)) env[key] = value
+    if (value !== undefined && !isSensitiveEnvEntry(key, value) && !key.toUpperCase().startsWith(DSH_ENV_PREFIX)) env[key] = value
   }
   // A child Node ignores the inherited proxy variables unless the flag this adds is set, so an MCP
   // stdio server or subagent CLI would connect directly while its parent proxies. The same overlay
