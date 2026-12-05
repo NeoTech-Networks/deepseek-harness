@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { isSensitiveEnvEntry, scrubbedParentEnv } from '../src/index.ts'
 
 // Synthetic values only: none of these is a real credential.
-const PROBES: Record<string, string> = {
+const PROBES = {
   SCRUB_PROBE_MEMORY_DSN: 'postgresql://probe:synthetic@127.0.0.1:5432/probe',
   scrub_probe_lower_dsn: 'host=127.0.0.1 dbname=probe',
   DSN: 'host=127.0.0.1',
@@ -13,7 +13,7 @@ const PROBES: Record<string, string> = {
   SCRUB_PROBE_DSNX: 'kept: the suffix must be exactly DSN',
   SCRUB_PROBE_EMAIL: 'probe@example.invalid',
   HTTPS_PROXY: 'http://probe:synthetic@proxy.invalid:8080',
-}
+} as const
 
 describe('scrubbedParentEnv connection strings', () => {
   const saved = new Map<string, string | undefined>()
