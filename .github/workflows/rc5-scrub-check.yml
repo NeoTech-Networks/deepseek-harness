@@ -1,0 +1,296 @@
+name: rc5 scrub check (scoped, not upstream CI)
+
+# Isolated Linux check for the fork's installed line (update/v0.2.2-rc.5).
+# It runs only on a push to its own branch, on standard GitHub-hosted runners
+# (free for public repositories), against two pinned commits: the line's base
+# and the scrub fix's head. It is NOT upstream's CI: no 16-core lanes, no
+# Windows coverage, no consumer or benchmark lanes.
+on:
+  push:
+    branches: [ci/rc5-scrub-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rc5-scrub-check
+  cancel-in-progress: false
+
+env:
+  PRIMARY_NODE_VERSION: '24'
+  DSH_TELEMETRY_DISABLED: '1'
+  BASE_SHA: a006506407bf76af3b2344b586267c3406ecedba
+  HEAD_SHA: 80151d93b0c7ca9bd9d42efb85ba96debbb3da18
+
+jobs:
+  checks:
+    name: checks / ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: a006506407bf76af3b2344b586267c3406ecedba
+          - side: head
+            sha: 80151d93b0c7ca9bd9d42efb85ba96debbb3da18
+    steps:
+      - name: Use runner-owned temporary storage
+        run: echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Confirm the exact commit
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+
+      - name: Redirect Node compile cache to runner temp
+        run: echo "NODE_COMPILE_CACHE=${{ runner.temp }}/node-compile-cache" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+
+      - name: Install dependencies and prepare bubblewrap
+        run: |
+          pnpm install --frozen-lockfile &
+          install_pid=$!
+          bash scripts/prepare-ci-bubblewrap.sh &
+          sandbox_pid=$!
+          install_status=0
+          wait "$install_pid" || install_status=$?
+          sandbox_status=0
+          wait "$sandbox_pid" || sandbox_status=$?
+          if (( install_status != 0 )); then exit "$install_status"; fi
+          exit "$sandbox_status"
+
+      - name: Typecheck
+        id: typecheck
+        continue-on-error: true
+        run: pnpm run typecheck
+
+      - name: Subprocess package specs (includes scrub.spec.ts)
+        id: subprocess
+        continue-on-error: true
+        run: pnpm exec vitest run packages/subprocess/subprocess/tests --reporter=default --reporter=json --outputFile.json="$RUNNER_TEMP/subprocess.json"
+
+      - name: Static gates
+        id: static
+        continue-on-error: true
+        env:
+          DSH_ARCHIVE_BASE_REF: ${{ env.BASE_SHA }}
+        run: |
+          set -o pipefail
+          pnpm run check:ci:static 2>&1 | tee "$RUNNER_TEMP/static.log"
+
+      - name: Record outcomes
+        if: always()
+        env:
+          SIDE: ${{ matrix.side }}
+          SHA: ${{ matrix.sha }}
+          TYPECHECK: ${{ steps.typecheck.outcome }}
+          SUBPROCESS: ${{ steps.subprocess.outcome }}
+          STATIC: ${{ steps.static.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome"
+          node -e '
+            const fs = require("fs");
+            const t = process.env.RUNNER_TEMP;
+            let tests = { total: 0, passed: 0, failed: 0, skipped: 0, failedNames: [] };
+            try {
+              const j = JSON.parse(fs.readFileSync(t + "/subprocess.json", "utf8"));
+              tests.total = j.numTotalTests; tests.passed = j.numPassedTests;
+              tests.failed = j.numFailedTests; tests.skipped = (j.numPendingTests || 0) + (j.numTodoTests || 0);
+              for (const f of j.testResults || []) for (const a of f.assertionResults || [])
+                if (a.status === "failed") tests.failedNames.push(a.fullName);
+            } catch (e) { tests.error = "no vitest json: " + e.message; }
+            let staticFail = [];
+            try {
+              staticFail = fs.readFileSync(t + "/static.log", "utf8").split("\n")
+                .filter(l => /\b(fail|failed|FAIL)\b/.test(l)).map(l => l.trim()).slice(0, 60);
+            } catch {}
+            const out = { kind: "checks", side: process.env.SIDE, sha: process.env.SHA,
+              typecheck: process.env.TYPECHECK, subprocess: process.env.SUBPROCESS,
+              static: process.env.STATIC, tests, staticFail };
+            fs.writeFileSync(t + "/outcome/checks-" + process.env.SIDE + ".json", JSON.stringify(out, null, 2));
+            console.log(JSON.stringify(out, null, 2));
+          '
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: outcome-checks-${{ matrix.side }}
+          path: ${{ runner.temp }}/outcome/
+
+      - name: Fail when any check failed
+        if: always()
+        run: |
+          test "${{ steps.typecheck.outcome }}" = success
+          test "${{ steps.subprocess.outcome }}" = success
+          test "${{ steps.static.outcome }}" = success
+
+  coverage:
+    name: coverage / ${{ matrix.side }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - side: base
+            sha: a006506407bf76af3b2344b586267c3406ecedba
+          - side: head
+            sha: 80151d93b0c7ca9bd9d42efb85ba96debbb3da18
+    env:
+      DSH_COVERAGE_TEST_TIMEOUT_MS: '90000'
+    steps:
+      - name: Use runner-owned temporary storage
+        run: echo "TMPDIR=${{ runner.temp }}" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+
+      - name: Confirm the exact commit
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+
+      - name: Redirect Node compile cache to runner temp
+        run: echo "NODE_COMPILE_CACHE=${{ runner.temp }}/node-compile-cache" >> "$GITHUB_ENV"
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+
+      - name: Install dependencies and prepare bubblewrap
+        run: |
+          pnpm install --frozen-lockfile &
+          install_pid=$!
+          bash scripts/prepare-ci-bubblewrap.sh &
+          sandbox_pid=$!
+          install_status=0
+          wait "$install_pid" || install_status=$?
+          sandbox_status=0
+          wait "$sandbox_pid" || sandbox_status=$?
+          if (( install_status != 0 )); then exit "$install_status"; fi
+          exit "$sandbox_status"
+
+      - name: Exhaustive coverage
+        id: coverage
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          pnpm run check:ci:coverage 2>&1 | tee "$RUNNER_TEMP/coverage.log"
+
+      - name: Record outcome
+        if: always()
+        env:
+          SIDE: ${{ matrix.side }}
+          SHA: ${{ matrix.sha }}
+          COVERAGE: ${{ steps.coverage.outcome }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/outcome"
+          node -e '
+            const fs = require("fs");
+            const t = process.env.RUNNER_TEMP;
+            let fails = [];
+            try {
+              fails = fs.readFileSync(t + "/coverage.log", "utf8").split("\n")
+                .filter(l => /\b(fail|failed|FAIL)\b/.test(l)).map(l => l.trim()).slice(0, 80);
+            } catch {}
+            const out = { kind: "coverage", side: process.env.SIDE, sha: process.env.SHA,
+              coverage: process.env.COVERAGE, fails };
+            fs.writeFileSync(t + "/outcome/coverage-" + process.env.SIDE + ".json", JSON.stringify(out, null, 2));
+            console.log(JSON.stringify(out, null, 2));
+          '
+
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: outcome-coverage-${{ matrix.side }}
+          path: ${{ runner.temp }}/outcome/
+
+      - name: Fail when coverage failed
+        if: always()
+        run: test "${{ steps.coverage.outcome }}" = success
+
+  report:
+    name: report and head status
+    needs: [checks, coverage]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/download-artifact@v8.0.1
+        continue-on-error: true
+        with:
+          pattern: outcome-*
+          merge-multiple: true
+          path: outcome
+
+      - name: Compare base and head, post status on the exact head only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const read = n => { try { return JSON.parse(fs.readFileSync("outcome/" + n, "utf8")); } catch { return null; } };
+            const cb = read("checks-base.json"), ch = read("checks-head.json");
+            const vb = read("coverage-base.json"), vh = read("coverage-head.json");
+            const names = o => new Set(o && o.tests ? o.tests.failedNames : []);
+            const nb = names(cb), nh = names(ch);
+            const newFail = [...nh].filter(n => !nb.has(n)), fixed = [...nb].filter(n => !nh.has(n));
+            const row = (o, k) => o ? String(o[k]) : "not run";
+            const tc = o => o && o.tests ? `${o.tests.total} total, ${o.tests.passed} passed, ${o.tests.failed} failed, ${o.tests.skipped} skipped` : "not run";
+            let md = "## rc5 scrub check (scoped Linux checks, not upstream CI)\n\n";
+            md += "| Check | base " + process.env.BASE_SHA.slice(0, 10) + " | head " + process.env.HEAD_SHA.slice(0, 10) + " |\n|---|---|---|\n";
+            md += `| typecheck | ${row(cb, "typecheck")} | ${row(ch, "typecheck")} |\n`;
+            md += `| subprocess specs | ${row(cb, "subprocess")} (${tc(cb)}) | ${row(ch, "subprocess")} (${tc(ch)}) |\n`;
+            md += `| static gates | ${row(cb, "static")} | ${row(ch, "static")} |\n`;
+            md += `| coverage | ${row(vb, "coverage")} | ${row(vh, "coverage")} |\n\n`;
+            md += "Subprocess failures only on head: " + (newFail.join("; ") || "none") + "\n\n";
+            md += "Subprocess failures only on base: " + (fixed.join("; ") || "none") + "\n\n";
+            for (const [label, o, key] of [["static base", cb, "staticFail"], ["static head", ch, "staticFail"], ["coverage base", vb, "fails"], ["coverage head", vh, "fails"]]) {
+              md += `### ${label} failure lines\n\n` + "```\n" + ((o && o[key] && o[key].join("\n")) || "(none recorded)") + "\n```\n\n";
+            }
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+            const checksOk = !!ch && ch.typecheck === "success" && ch.subprocess === "success" && ch.static === "success"
+              && ch.tests && ch.tests.total > 0 && ch.tests.passed > 0 && ch.tests.failed === 0;
+            const bad = [];
+            if (!ch) bad.push("checks not run");
+            else {
+              if (ch.typecheck !== "success") bad.push("typecheck " + ch.typecheck);
+              if (ch.subprocess !== "success" || !ch.tests || ch.tests.failed !== 0 || !(ch.tests.total > 0)) bad.push("subprocess " + ch.subprocess + " " + tc(ch));
+              if (ch.static !== "success") bad.push("static " + ch.static);
+            }
+            const covOk = !!vh && vh.coverage === "success";
+            const out = [
+              { context: "rc5 Linux scoped checks (not upstream CI)", state: checksOk ? "success" : "failure",
+                description: (checksOk ? "typecheck, subprocess " + tc(ch) + ", static passed" : bad.join("; ")).slice(0, 139) },
+              { context: "rc5 Linux scoped coverage (not upstream CI)", state: covOk ? "success" : "failure",
+                description: (covOk ? "check:ci:coverage passed" : "coverage " + (vh ? vh.coverage : "not run (timed out or cancelled)")).slice(0, 139) },
+            ];
+            fs.writeFileSync("statuses.json", JSON.stringify(out));
+            console.log(JSON.stringify(out, null, 2));
+          '
+          node -e 'for (const s of JSON.parse(require("fs").readFileSync("statuses.json","utf8"))) console.log([s.state, s.context, s.description].join("\t"))' |
+          while IFS=$'\t' read -r state context description; do
+            gh api --method POST "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
+              -f state="$state" -f context="$context" -f description="$description" -f target_url="$RUN_URL" --jq '.state + " " + .context'
+          done
