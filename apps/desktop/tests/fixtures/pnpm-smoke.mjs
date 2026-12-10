@@ -44,7 +44,8 @@ console.log('desktop-node-script-ok')
     const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:systemroot|windir|comspec|LD_LIBRARY_PATH)$/iu.test(name)))
     const systemBin = process.platform === 'win32' ? join(process.env.SystemRoot, 'System32') : '/usr/bin:/bin'
     const run = args => execFileSync(process.execPath, ['--expose-internals', pnpm, ...args], {
-      cwd: scratch, encoding: 'utf8', timeout: 45_000, windowsHide: true,
+      // Local (2026-12-09, Steve's card): 45 s was too short under the on-access scanner; every check still must pass.
+      cwd: scratch, encoding: 'utf8', timeout: 180_000, windowsHide: true,
       env: { ...environment, pnpm_config_verify_deps_before_run: 'false',
         ELECTRON_RUN_AS_NODE: '1', DSH_DESKTOP_NODE_EXECUTABLE: process.execPath,
         PATH: `${join(resourcesRuntime, 'bin')}${delimiter}${systemBin}`,
