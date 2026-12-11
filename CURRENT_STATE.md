@@ -211,3 +211,20 @@
   Edits outside this block are preserved.
   Last write: actor=claude-code:steve session=fbbc0a06-fc96-4dc8-a5b7-5f63f7f39efc at=2026-11-17T13:30:04.640899+00:00
 -->
+
+<!-- claude-memory-actor:begin
+  Auto-managed by the claude-memory save-state hook.
+  Anything between :begin and :end is overwritten on every save-state.
+  Edits outside this block are preserved.
+  Last write: actor=claude-code:steve session=ef69d734-a215-44e1-91a6-4fc2eee930b6 at=2026-12-11T22:04:37.641881+00:00
+-->
+## Last save-state (2026-12-11T22:04:37.641881+00:00)
+
+- Trigger: `save_state`
+- Actor: `claude-code:steve`
+- Session id: `ef69d734-a215-44e1-91a6-4fc2eee930b6`
+- Repos touched: deepseek-harness (source: transcript scan)
+- Plan: (none)
+- Transcript: C:\Users\SteveDempsey\.claude\projects\C--Projects-general\ac7c9db3-7a34-4e11-b24f-a0129f7dab2a.jsonl
+
+<!-- claude-memory-actor:end -->
